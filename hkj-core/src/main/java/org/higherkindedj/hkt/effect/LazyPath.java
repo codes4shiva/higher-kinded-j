@@ -114,8 +114,8 @@ public final class LazyPath<A> implements Chainable<LazyPath<?>, A>, Deferred<A>
    * Creates a LazyPath that defers computation until first access.
    *
    * <p>The supplier is called when the value is first requested, and not again unless that call
-   * runs out of memory or stack, which is not kept. A supplier that returns null fails the path
-   * with a {@link NullPointerException} when it is forced.
+   * runs out of memory or stack, or is cancelled, which is not kept. A supplier that returns null
+   * fails the path with a {@link NullPointerException} when it is forced.
    *
    * @param supplier the supplier for the value; must not be null, and must not return null
    * @param <A> the value type
@@ -132,8 +132,8 @@ public final class LazyPath<A> implements Chainable<LazyPath<?>, A>, Deferred<A>
    * Creates a LazyPath that defers computation which may throw.
    *
    * <p>The supplier is called when the value is first requested, and not again unless that call
-   * runs out of memory or stack, which is not kept. A supplier that returns null fails the path
-   * with a {@link NullPointerException} when it is forced.
+   * runs out of memory or stack, or is cancelled, which is not kept. A supplier that returns null
+   * fails the path with a {@link NullPointerException} when it is forced.
    *
    * @param supplier the supplier for the value; must not be null, and must not return null
    * @param <A> the value type
@@ -153,7 +153,9 @@ public final class LazyPath<A> implements Chainable<LazyPath<?>, A>, Deferred<A>
    *
    * <p>Subsequent calls return the cached value without recomputation. If the computation throws an
    * exception, it will be cached and re-thrown on subsequent calls, except an {@link
-   * OutOfMemoryError} or a {@link StackOverflowError}, which is thrown but not cached.
+   * OutOfMemoryError}, a {@link StackOverflowError} or a cancellation, which is thrown but not
+   * cached. A cancellation is an {@link InterruptedException}, as the failure or one of its causes,
+   * or any failure while the thread is interrupted.
    *
    * @return the computed value
    * @throws RuntimeException wrapping a checked exception the computation throws; an unchecked
@@ -236,12 +238,12 @@ public final class LazyPath<A> implements Chainable<LazyPath<?>, A>, Deferred<A>
     LazyPath<B> typedOther = (LazyPath<B>) otherLazy;
 
     return new LazyPath<>(
-        Lazy.defer(
-            () -> {
-              A a = this.lazy.force();
-              B b = typedOther.lazy.force();
-              return Objects.requireNonNull(combiner.apply(a, b), "combiner must not return null");
-            }));
+        lazy.flatMap(
+            a ->
+                typedOther.lazy.map(
+                    b ->
+                        Objects.requireNonNull(
+                            combiner.apply(a, b), "combiner must not return null"))));
   }
 
   /**
@@ -266,14 +268,14 @@ public final class LazyPath<A> implements Chainable<LazyPath<?>, A>, Deferred<A>
     Objects.requireNonNull(combiner, "combiner must not be null");
 
     return new LazyPath<>(
-        Lazy.defer(
-            () -> {
-              A a = this.lazy.force();
-              B b = second.lazy.force();
-              C c = third.lazy.force();
-              return Objects.requireNonNull(
-                  combiner.apply(a, b, c), "combiner must not return null");
-            }));
+        lazy.flatMap(
+            a ->
+                second.lazy.flatMap(
+                    b ->
+                        third.lazy.map(
+                            c ->
+                                Objects.requireNonNull(
+                                    combiner.apply(a, b, c), "combiner must not return null")))));
   }
 
   // ===== Chainable implementation =====
@@ -310,11 +312,8 @@ public final class LazyPath<A> implements Chainable<LazyPath<?>, A>, Deferred<A>
     Objects.requireNonNull(supplier, "supplier must not be null");
 
     return new LazyPath<>(
-        Lazy.defer(
-            () -> {
-              // Force this lazy for sequencing
-              this.lazy.force();
-
+        lazy.flatMap(
+            _ -> {
               Chainable<? extends LazyPath<?>, B> result = supplier.get();
               Objects.requireNonNull(result, "supplier must not return null");
 
@@ -324,7 +323,7 @@ public final class LazyPath<A> implements Chainable<LazyPath<?>, A>, Deferred<A>
 
               @SuppressWarnings("unchecked")
               LazyPath<B> typedResult = (LazyPath<B>) lazyPath;
-              return typedResult.lazy.force();
+              return typedResult.lazy;
             }));
   }
 

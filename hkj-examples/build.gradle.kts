@@ -188,6 +188,13 @@ val bookVerify = tasks.register<Test>("bookVerify") {
     inputs.dir(skillsDir).withPropertyName("skillSources").withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("hkj.skills.dir", skillsDir.asFile.absolutePath)
 
+    // The checker's diagnostics link into the book, and a link to a heading must name a pinned id.
+    val checkerMessages =
+        rootProject.layout.projectDirectory.file(
+            "hkj-checker/src/main/java/org/higherkindedj/checker/DiagnosticMessages.java")
+    inputs.file(checkerMessages).withPropertyName("checkerMessages").withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("hkj.checker.messages", checkerMessages.asFile.absolutePath)
+
     // Every exercise count in the book and README is held to the tutorial code that it counts.
     val tutorialsDir = layout.projectDirectory.dir("src/test/java/org/higherkindedj/tutorial")
     inputs.dir(tutorialsDir).withPropertyName("tutorialSources").withPathSensitivity(PathSensitivity.RELATIVE)
@@ -215,6 +222,13 @@ val bookVerify = tasks.register<Test>("bookVerify") {
         .withPropertyName("basicExampleSources")
         .withPathSensitivity(PathSensitivity.RELATIVE)
     systemProperty("hkj.basic.examples.dir", basicExampleSources.asFile.absolutePath)
+    // The resilience-order check reads every main example source, the order workflows included.
+    val allExampleSources = layout.projectDirectory.dir("src/main/java/org/higherkindedj/example")
+    inputs
+        .files(allExampleSources.asFileTree)
+        .withPropertyName("allExampleSources")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("hkj.example.root.dir", allExampleSources.asFile.absolutePath)
     inputs
         .files(layout.projectDirectory.dir("src/test/java/org/higherkindedj/example/book").asFileTree)
         .withPropertyName("bookExampleTestSources")

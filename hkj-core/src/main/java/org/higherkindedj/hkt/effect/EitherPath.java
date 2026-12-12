@@ -648,23 +648,26 @@ public final class EitherPath<E, A> implements Recoverable<EitherPath<? extends 
 
   /**
    * Executes the step with retry on <em>thrown exceptions only</em>, per the policy's predicate. A
-   * {@code Left} is a business decision, not a fault - it is returned as-is and never retried; this
+   * {@code Left} is a business decision, not a fault: it is returned as-is and never retried. This
    * overload is the pure railway default. To also retry selected typed errors, use {@link
    * #withRetry(Supplier, Predicate, RetryPolicy)}.
    *
    * <p>Do not wrap a non-idempotent step (e.g. a payment): retry re-invokes the whole supplier.
-   * Ordering note: the default policy predicate retries every exception, so a retry wrapped around
-   * {@link #withCircuitBreaker(Supplier, CircuitBreaker)} will also retry {@link
-   * CircuitOpenException} against an open circuit - exclude it via {@link RetryPolicy#retryIf},
-   * place the breaker outside the retry, or, where the caller can afford to wait (a batch job,
-   * say), let each retry wait for the circuit with {@code delayFrom(RetryAfterHint::read)}.
+   * Open circuit: a {@link CircuitOpenException} that a breaker inside this retry throws, as in a
+   * step that calls {@link #withCircuitBreaker(Supplier, CircuitBreaker)}, stops the retry at once
+   * and is rethrown, as every retry does, unless the policy's predicate selects it and the policy
+   * reads a wait from it, as {@code delayFrom(RetryAfterHint::read)} does: the retry then waits as
+   * long as the rejection says, up to the policy's {@code maxDelay}. Chaining the breaker after the
+   * retry instead costs the breaker its count: it sees a whole retry loop as one call, a loop that
+   * runs out may count as a success, and its call timeout bounds the loop, backoff waits included.
    *
    * @param step produces a fresh attempt each invocation; must not be null
    * @param policy the retry policy; must not be null
    * @param <E> the error type
    * @param <A> the success type
    * @return the final outcome as a path; never null
-   * @throws RetryExhaustedException if attempts are exhausted on a thrown exception
+   * @throws RetryExhaustedException if attempts are exhausted on a thrown exception other than an
+   *     open circuit's rejection, which is rethrown as is
    * @throws NullPointerException if any argument is null
    */
   public static <E, A> EitherPath<E, A> withRetry(
@@ -677,17 +680,21 @@ public final class EitherPath<E, A> implements Recoverable<EitherPath<? extends 
   /**
    * Executes the step with railway-aware retry: thrown exceptions retry per the policy's predicate,
    * and a {@code Left} retries only when {@code retryOn} selects it (e.g. {@code
-   * SystemError::isTransient}). A {@code Left} the predicate does not select - a business error
-   * such as "card declined" - is returned immediately, never retried. On exhaustion while retrying
-   * a selected {@code Left}, the last {@code Left} is returned, keeping errors on the typed
-   * channel.
+   * SystemError::isTransient}). A {@code Left} the predicate does not select, a business error such
+   * as "card declined", is returned immediately, never retried. On exhaustion while retrying a
+   * selected {@code Left}, the last {@code Left} is returned, keeping errors on the typed channel.
    *
    * <p>Do not wrap a non-idempotent step (e.g. a payment): retry re-invokes the whole supplier.
-   * Ordering note: the default policy predicate retries every exception, so a retry wrapped around
-   * {@link #withCircuitBreaker(Supplier, CircuitBreaker)} will also retry {@link
-   * CircuitOpenException} against an open circuit - exclude it via {@link RetryPolicy#retryIf},
-   * place the breaker outside the retry, or, where the caller can afford to wait (a batch job,
-   * say), let each retry wait for the circuit with {@code delayFrom(RetryAfterHint::read)}.
+   * Open circuit: a {@link CircuitOpenException} that a breaker inside this retry throws, as in a
+   * step that calls {@link #withCircuitBreaker(Supplier, CircuitBreaker)}, stops the retry at once
+   * and is rethrown, as every retry does, unless the policy's predicate selects it and the policy
+   * reads a wait from it, as {@code delayFrom(RetryAfterHint::read)} does: the retry then waits as
+   * long as the rejection says, up to the policy's {@code maxDelay}. With an {@code onOpen}
+   * function the rejection is a typed {@code Left}, which this stop does not reach: {@code retryOn}
+   * retries it whenever it selects it, so leave it out of {@code retryOn} unless the policy reads
+   * its wait. Chaining the breaker after the retry instead costs the breaker its count: it sees a
+   * whole retry loop as one call, a loop that runs out may count as a success, and its call timeout
+   * bounds the loop, backoff waits included.
    *
    * <p>A policy given {@code delayFrom(RetryAfterHint::read)} reads a selected {@code Left} that
    * implements {@link RetryAfterHint} as it reads a failure; a hint of its own that answers every
@@ -701,7 +708,8 @@ public final class EitherPath<E, A> implements Recoverable<EitherPath<? extends 
    * @param <E> the error type
    * @param <A> the success type
    * @return the final outcome as a path; never null
-   * @throws RetryExhaustedException if attempts are exhausted on a thrown exception
+   * @throws RetryExhaustedException if attempts are exhausted on a thrown exception other than an
+   *     open circuit's rejection, which is rethrown as is
    * @throws NullPointerException if any argument is null
    */
   public static <E, A> EitherPath<E, A> withRetry(
@@ -747,7 +755,8 @@ public final class EitherPath<E, A> implements Recoverable<EitherPath<? extends 
    * @param <E> the error type
    * @param <A> the success type
    * @return the final outcome as a path; never null
-   * @throws RetryExhaustedException if attempts are exhausted on a thrown exception
+   * @throws RetryExhaustedException if attempts are exhausted on a thrown exception other than an
+   *     open circuit's rejection, which is rethrown as is
    * @throws NullPointerException if any argument is null
    */
   public static <E, A> EitherPath<E, A> withRetry(
@@ -773,13 +782,14 @@ public final class EitherPath<E, A> implements Recoverable<EitherPath<? extends 
    * as a payment that reached the gateway, so the {@code Left} means its outcome is unknown, not
    * that it did not happen, and it does not carry a failure the step threw while it stopped, such
    * as a failed rollback. A {@code TimeoutException} thrown by code <em>inside</em> the step is
-   * indistinguishable from the budget running out, so it is also mapped to {@code onTimeout}; and
-   * the step runs on a fresh virtual thread, so caller {@code ThreadLocal}s and {@code ScopedValue}
-   * bindings are not visible inside it. An interrupt of the caller is passed on to the step: once
-   * the step stops, this method throws a {@code VTaskExecutionException} wrapping the {@code
-   * InterruptedException}, with the interrupt status set. For a step that cannot stop at once, use
-   * a {@link VResultPath} and {@code detachOnCancel().withTimeout(duration, onTimeout)}, which
-   * gives the typed timeout when the budget runs out.
+   * indistinguishable from the budget running out, so it is also mapped to {@code onTimeout}. The
+   * step runs on the caller's thread, so the caller's {@code ThreadLocal}s and {@code ScopedValue}
+   * bindings are visible inside it. An interrupt of the caller reaches the step: once the step
+   * stops, this method throws a {@code VTaskExecutionException} wrapping the {@code
+   * InterruptedException} that {@link VTask#timeout} reports, with the interrupt status set. For a
+   * step that cannot stop at once, use a {@link VResultPath} and {@code
+   * detachOnCancel().withTimeout(duration, onTimeout)}, which gives the typed timeout when the
+   * budget runs out.
    *
    * @param step the computation to bound; must not be null
    * @param duration the time budget; must not be null
@@ -821,8 +831,8 @@ public final class EitherPath<E, A> implements Recoverable<EitherPath<? extends 
    * <p>The breaker also applies its configured per-call budget ({@code
    * CircuitBreakerConfig.callTimeout()}, 10 seconds by default): a step slower than that - even one
    * that would have produced a {@code Left} - counts as a breaker failure and surfaces as a {@code
-   * VTaskExecutionException} wrapping the checked {@code TimeoutException}. The step runs on a
-   * fresh virtual thread (see the {@link #withTimeout(Supplier, Duration, Supplier)} caveats).
+   * VTaskExecutionException} wrapping the checked {@code TimeoutException}. The step runs on the
+   * caller's thread (see the {@link #withTimeout(Supplier, Duration, Supplier)} caveats).
    *
    * @param step the computation to protect; must not be null
    * @param circuitBreaker the (shareable) breaker; must not be null
@@ -882,8 +892,8 @@ public final class EitherPath<E, A> implements Recoverable<EitherPath<? extends 
    * Executes the step through the bulkhead, bounding how many callers run it concurrently. A caller
    * that finds no permit free <em>waits</em> up to the bulkhead's configured {@code waitTimeout} (5
    * seconds by default) before {@link BulkheadFullException} propagates; use {@link
-   * #withBulkhead(Supplier, Bulkhead, Function)} to keep the rejection on the typed channel. Unlike
-   * the breaker, the step runs on the caller's thread.
+   * #withBulkhead(Supplier, Bulkhead, Function)} to keep the rejection on the typed channel. The
+   * step runs on the caller's thread.
    *
    * @param step the computation to protect; must not be null
    * @param bulkhead the (shareable) bulkhead; must not be null

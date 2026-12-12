@@ -18,6 +18,7 @@ import org.higherkindedj.hkt.function.Function3;
 import org.higherkindedj.hkt.maybe.Maybe;
 import org.higherkindedj.hkt.resilience.Bulkhead;
 import org.higherkindedj.hkt.resilience.CircuitBreaker;
+import org.higherkindedj.hkt.resilience.CircuitOpenException;
 import org.higherkindedj.hkt.resilience.RetryPolicy;
 import org.higherkindedj.hkt.trymonad.Try;
 import org.higherkindedj.hkt.vtask.VTask;
@@ -353,6 +354,12 @@ public sealed interface VTaskPath<A> extends VTaskKind<A>, Effectful<VTaskPath<?
   /**
    * Returns a VTaskPath that retries this computation according to the given policy.
    *
+   * <p>A {@link CircuitOpenException} that a breaker inside this retry throws, as in {@code
+   * .withCircuitBreaker(cb).withRetry(policy)}, stops the retry at once and is rethrown, as every
+   * retry does, unless the policy's predicate selects it and the policy reads a wait from it, as
+   * {@code delayFrom(RetryAfterHint::read)} does: the retry then waits as long as the rejection
+   * says, up to the policy's {@code maxDelay}.
+   *
    * @param policy the retry policy; must not be null
    * @return a new VTaskPath with retry behaviour
    */
@@ -382,11 +389,12 @@ public sealed interface VTaskPath<A> extends VTaskKind<A>, Effectful<VTaskPath<?
    * the computation is reported as the budget running out too, with that exception as its cause,
    * where the budget's own has none. {@code runSafe()} and {@code run().runSafe()} hold the checked
    * {@code TimeoutException} itself, while {@code unsafeRun()} wraps it per {@code VTask.run()}
-   * conventions. An interrupt of the caller is passed on to the computation, and the {@code
-   * InterruptedException} surfaces once it stops: as thrown from {@code run()}, held by {@code
-   * runSafe()} and {@code run().runSafe()}, and wrapped by {@code unsafeRun()}. Each of the last
-   * three sets the interrupt status. To fail when the budget runs out instead, whether or not the
-   * computation can stop at once, time out {@link #detachOnCancel()}.
+   * conventions. An interrupt of the caller reaches the computation, and the {@code
+   * InterruptedException} {@link VTask#timeout} reports surfaces once it stops: as thrown from
+   * {@code run()}, held by {@code runSafe()} and {@code run().runSafe()}, and wrapped by {@code
+   * unsafeRun()}. Each of the last three sets the interrupt status. To fail when the budget runs
+   * out instead, whether or not the computation can stop at once, time out {@link
+   * #detachOnCancel()}.
    *
    * @param duration the time budget; must not be null
    * @return a new VTaskPath bounded by the time budget

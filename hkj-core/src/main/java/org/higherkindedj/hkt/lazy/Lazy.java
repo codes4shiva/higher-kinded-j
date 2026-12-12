@@ -16,6 +16,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
 import org.higherkindedj.hkt.Unit;
 import org.higherkindedj.hkt.trymonad.Try;
+import org.higherkindedj.hkt.util.Cancellation;
 import org.higherkindedj.hkt.util.validation.Validation;
 import org.jspecify.annotations.Nullable;
 
@@ -30,18 +31,23 @@ import org.jspecify.annotations.Nullable;
  *   <li><b>Memoisation:</b> Once evaluated, the result (or exception) is cached for subsequent
  *       calls.
  *   <li><b>Thread-Safe:</b> The computation, and the function of each flatMap step, runs only once,
- *       even when several threads force it at once, unless running out of memory or stack stops it,
- *       as below. A thread forcing a Lazy that another thread is working out waits for that
- *       thread's value, and this holds for a flatMap step that a chain reaches as well. A thread
- *       interrupted while it waits keeps waiting, and is interrupted again once it has the value it
- *       waited for, so a later step of its own chain runs interrupted. Work it takes over from a
- *       thread that ran out of memory or stack runs without the interrupt.
+ *       even when several threads force it at once, unless running out of memory or stack, or a
+ *       cancellation, stops it, as below. A thread forcing a Lazy that another thread is working
+ *       out waits for that thread's value, and this holds for a flatMap step that a chain reaches
+ *       as well. A thread interrupted while it waits keeps waiting, and is interrupted again once
+ *       it has the value it waited for, so a later step of its own chain runs interrupted. Work it
+ *       takes over from a thread that ran out of memory or stack, or was cancelled, runs without
+ *       the interrupt.
  *   <li><b>Exception Handling:</b> If the computation throws an exception, it is cached and
- *       re-thrown on each {@code force()} call. Running out of memory or stack, an {@link
- *       OutOfMemoryError} or a {@link StackOverflowError}, is thrown but not cached: each Lazy the
+ *       re-thrown on each {@code force()} call. Two kinds of failure are thrown but not cached, as
+ *       neither is a lasting failure of the work. One is running out of memory or stack, an {@link
+ *       OutOfMemoryError} or a {@link StackOverflowError}. The other is a cancellation: an {@link
+ *       InterruptedException}, as the failure or one of its causes at any depth, or any failure
+ *       while the thread is interrupted, the rule {@code VTask.memoize} follows too. Each Lazy the
  *       thread was working out is left unevaluated, and the next {@code force()} runs its work
- *       again. A thread already waiting for one runs the work itself rather than getting the error,
- *       though it may take up to ten seconds to notice.
+ *       again. A thread already waiting for one runs the work itself rather than getting the
+ *       failure, though after running out of memory or stack it may take up to ten seconds to
+ *       notice.
  *   <li><b>Always a Value:</b> A Lazy never holds {@code null}. A computation or function that
  *       returns {@code null} fails with a {@link NullPointerException} naming it, cached like any
  *       other exception.
@@ -96,8 +102,9 @@ public final class Lazy<A> {
   }
 
   /**
-   * One thread's work on a Lazy, and on each step of its flatMap chain that the thread claims. Each
-   * claim is made inside the {@code try} in {@link #outcome()} whose {@code catch} stops the run.
+   * One thread's work on a Lazy, and on each step of its map or flatMap chain that the thread
+   * claims. Each claim is made inside the {@code try} in {@link #outcome()} whose {@code catch}
+   * stops the run.
    */
   private static final class Run {
     /** An id, so that a Lazy let go does not keep the thread it was worked out on. */
@@ -145,8 +152,10 @@ public final class Lazy<A> {
   /**
    * Forces the evaluation of the computation if not already evaluated, and returns the result. Once
    * evaluated, it is not evaluated again. If the computation fails, the exception is cached and
-   * re-thrown on subsequent calls, except an {@link OutOfMemoryError} or a {@link
-   * StackOverflowError}, which is thrown but leaves the Lazy unevaluated.
+   * re-thrown on subsequent calls, except an {@link OutOfMemoryError}, a {@link StackOverflowError}
+   * or a cancellation, which is thrown but leaves the Lazy unevaluated. A cancellation is an {@link
+   * InterruptedException}, as the failure or one of its causes, or any failure while the thread is
+   * interrupted.
    *
    * @return The computed value. Never null.
    * @throws Throwable if the lazy computation fails, including a {@link NullPointerException} when
@@ -158,11 +167,11 @@ public final class Lazy<A> {
 
   /**
    * The outcome of this Lazy, working it out, or waiting for the thread working it out. If an error
-   * cuts the run short, such as running out of memory or stack, the run lets go of every Lazy it
-   * has not settled, so that no thread waits for one for ever. Letting go is one write to a field,
-   * as a call could need the memory or stack that has run out.
+   * cuts the run short, such as running out of memory or stack, or a cancellation, the run lets go
+   * of every Lazy it has not settled, so that no thread waits for one for ever. Letting go is one
+   * write to a field, as a call could need the memory or stack that has run out.
    */
-  private Try<A> outcome() {
+  private Try<A> outcome() throws Throwable {
     boolean interrupted = false;
     try {
       while (true) {
@@ -183,7 +192,7 @@ public final class Lazy<A> {
             if (claim(own)) {
               return settle(own, compute(run));
             }
-          } catch (Throwable t) { // out of memory or stack, or a failure in the run's own steps
+          } catch (Throwable t) { // out of memory or stack, cancelled, or the run's own failure
             run.stopped = true;
             run.stopping.complete(DONE); // wakes the threads waiting now, if it can
             throw t;
@@ -284,8 +293,8 @@ public final class Lazy<A> {
   }
 
   /** Works out the value of this Lazy, which {@code run} has claimed. */
-  private Try<?> compute(Run run) {
-    return computation instanceof FlatMapComputation<?, ?> chain
+  private Try<?> compute(Run run) throws Throwable {
+    return computation instanceof Chained<?> chain
         ? settleChain(chain, run)
         : attempt(
             () -> Objects.requireNonNull(computation.get(), "computation must not return null"));
@@ -302,34 +311,38 @@ public final class Lazy<A> {
 
   /**
    * Runs {@code work}, turning anything it throws into a failure, except running out of memory or
-   * stack, which would not be a lasting failure of the work, and so is not kept.
+   * stack, or a cancellation, which would not be a lasting failure of the work, and so is not kept.
    */
-  private static <T> Try<T> attempt(ThrowableSupplier<T> work) {
+  private static <T> Try<T> attempt(ThrowableSupplier<T> work) throws Throwable {
     try {
       return Try.success(work.get());
     } catch (OutOfMemoryError | StackOverflowError e) {
       throw e;
     } catch (Throwable t) {
+      if (Cancellation.cancelled(t)) {
+        throw t;
+      }
       return Try.failure(t);
     }
   }
 
   /**
-   * Works out a chain of flatMap steps iteratively, to avoid stack overflow. Each step {@code run}
-   * claims is settled with the outcome that reaches it, a value or a failure alike.
+   * Works out a chain of map and flatMap steps iteratively, to avoid stack overflow. Each step
+   * {@code run} claims is settled with the outcome that reaches it, a value or a failure alike.
    */
-  private static Try<?> settleChain(FlatMapComputation<?, ?> chain, Run run) {
+  private static Try<?> settleChain(Chained<?> chain, Run run) throws Throwable {
     Deque<ChainStep> steps = new ArrayDeque<>();
-    steps.push(new ChainStep.Apply(function(chain)));
+    steps.push(chain.step());
     Try<?> outcome = unwind(chain.source(), steps, run).outcome();
     while (!steps.isEmpty()) {
       outcome =
           switch (steps.pop()) {
             case ChainStep.Apply(Function<Object, Lazy<?>> function) ->
-                switch (outcome.flatMap(value -> next(function, value))) {
+                switch (next(function, outcome)) {
                   case Try.Success<Lazy<?>>(Lazy<?> next) -> unwind(next, steps, run).outcome();
                   case Try.Failure<Lazy<?>>(Throwable cause) -> Try.failure(cause);
                 };
+            case ChainStep.Map(Function<Object, ?> function) -> mapped(function, outcome);
             case ChainStep.Settle(Lazy<?> owner, Evaluation.Running<?> running) ->
                 owner.settle(running, outcome);
           };
@@ -338,31 +351,44 @@ public final class Lazy<A> {
   }
 
   /**
-   * Applies a step's function, turning anything it throws, or a null it returns, into a failure.
+   * Applies a map step's function to the outcome so far, turning anything it throws, or a null it
+   * returns, into a failure, as {@link #attempt} does. A failure so far is passed on.
    */
-  private static Try<Lazy<?>> next(Function<Object, Lazy<?>> function, Object value) {
-    return attempt(
-        () -> {
-          Lazy<?> next = function.apply(value);
-          Validation.function().requireNonNullResult(next, "f", FLAT_MAP);
-          return next;
-        });
-  }
-
-  @SuppressWarnings("unchecked") // a flatMap's function takes the value of its source
-  private static Function<Object, Lazy<?>> function(FlatMapComputation<?, ?> chain) {
-    return (Function<Object, Lazy<?>>) (Function<?, ?>) chain.function();
+  private static Try<?> mapped(Function<Object, ?> function, Try<?> outcome) throws Throwable {
+    return switch (outcome) {
+      case Try.Success<?>(Object value) ->
+          attempt(() -> Objects.requireNonNull(function.apply(value), "f must not return null"));
+      case Try.Failure<?> failure -> failure;
+    };
   }
 
   /**
-   * Claims each flatMap Lazy from {@code lazy} down for {@code run}, pushing a step to settle it
-   * and one to apply its function, and returns the first Lazy it cannot claim.
+   * Applies a step's function to the outcome so far, turning anything it throws, or a null it
+   * returns, into a failure, as {@link #attempt} does. A failure so far is passed on. It does not
+   * use {@link Try#flatMap}, which would keep a cancellation the function throws.
+   */
+  private static Try<Lazy<?>> next(Function<Object, Lazy<?>> function, Try<?> outcome)
+      throws Throwable {
+    return switch (outcome) {
+      case Try.Success<?>(Object value) ->
+          attempt(
+              () -> {
+                Lazy<?> next = function.apply(value);
+                Validation.function().requireNonNullResult(next, "f", FLAT_MAP);
+                return next;
+              });
+      case Try.Failure<?>(Throwable cause) -> Try.failure(cause);
+    };
+  }
+
+  /**
+   * Claims each map or flatMap Lazy from {@code lazy} down for {@code run}, pushing a step to
+   * settle it and one to apply its function, and returns the first Lazy it cannot claim.
    */
   private static Lazy<?> unwind(Lazy<?> lazy, Deque<ChainStep> steps, Run run) {
     Lazy<?> current = lazy;
-    while (current.computation instanceof FlatMapComputation<?, ?> chain
-        && claimStep(current, steps, run)) {
-      steps.push(new ChainStep.Apply(function(chain)));
+    while (current.computation instanceof Chained<?> chain && claimStep(current, steps, run)) {
+      steps.push(chain.step());
       current = chain.source();
     }
     return current;
@@ -378,11 +404,14 @@ public final class Lazy<A> {
     return claimed;
   }
 
-  /** A step of a flatMap chain that {@link #settleChain} has still to run. */
+  /** A step of a map or flatMap chain that {@link #settleChain} has still to run. */
   private sealed interface ChainStep {
 
     /** Applies a flatMap function to the value of the Lazy before it. */
     record Apply(Function<Object, Lazy<?>> function) implements ChainStep {}
+
+    /** Applies a map function to the value of the Lazy before it. */
+    record Map(Function<Object, ?> function) implements ChainStep {}
 
     /** Stores the outcome just worked out in a Lazy the chain claimed. */
     record Settle(Lazy<?> owner, Evaluation.Running<?> running) implements ChainStep {}
@@ -401,8 +430,7 @@ public final class Lazy<A> {
    */
   public <B> Lazy<B> map(Function<? super A, ? extends B> f) {
     Validation.function().require(f, "f", MAP);
-    return Lazy.defer(
-        () -> Objects.requireNonNull(f.apply(this.force()), "f must not return null"));
+    return new Lazy<>(new MapComputation<>(this, f), unevaluated());
   }
 
   /**
@@ -421,10 +449,20 @@ public final class Lazy<A> {
     return new Lazy<>(new FlatMapComputation<>(this, f), unevaluated());
   }
 
+  /** A computation worked out from the value of another Lazy, in the loop of settleChain. */
+  private sealed interface Chained<B> extends ThrowableSupplier<B> {
+
+    /** The Lazy whose value this computation needs. */
+    Lazy<?> source();
+
+    /** The step that works this computation out from its source's outcome. */
+    ChainStep step();
+  }
+
   /** Internal marker computation for flatMap chains, enabling iterative evaluation in force(). */
   private record FlatMapComputation<A, B>(
       Lazy<A> source, Function<? super A, ? extends Lazy<? extends B>> function)
-      implements ThrowableSupplier<B> {
+      implements Chained<B> {
     @Override
     public B get() throws Throwable {
       // Direct evaluation fallback — not used when force() detects the chain
@@ -432,14 +470,38 @@ public final class Lazy<A> {
       Validation.function().requireNonNullResult(nextLazy, "f", FLAT_MAP);
       return nextLazy.force();
     }
+
+    @Override
+    public ChainStep step() {
+      @SuppressWarnings("unchecked") // a flatMap's function takes the value of its source
+      Function<Object, Lazy<?>> applied = (Function<Object, Lazy<?>>) (Function<?, ?>) function;
+      return new ChainStep.Apply(applied);
+    }
+  }
+
+  /** Internal marker computation for map chains, enabling iterative evaluation in force(). */
+  private record MapComputation<A, B>(Lazy<A> source, Function<? super A, ? extends B> function)
+      implements Chained<B> {
+    @Override
+    public B get() throws Throwable {
+      // Direct evaluation fallback, not used when force() detects the chain
+      return Objects.requireNonNull(function.apply(source.force()), "f must not return null");
+    }
+
+    @Override
+    public ChainStep step() {
+      @SuppressWarnings("unchecked") // a map's function takes the value of its source
+      Function<Object, ?> applied = (Function<Object, ?>) (Function<?, ?>) function;
+      return new ChainStep.Map(applied);
+    }
   }
 
   /**
    * Returns whether this Lazy computation has been evaluated.
    *
    * <p>A Lazy is considered evaluated once it holds a value or an exception. An {@link
-   * OutOfMemoryError} or a {@link StackOverflowError} is not cached, so it leaves the Lazy
-   * unevaluated.
+   * OutOfMemoryError}, a {@link StackOverflowError} or a cancellation is not cached, so it leaves
+   * the Lazy unevaluated.
    *
    * @return {@code true} if the computation has been evaluated, {@code false} otherwise.
    */
@@ -451,8 +513,9 @@ public final class Lazy<A> {
    * Returns whether this Lazy computation has been evaluated and threw an exception.
    *
    * <p>A Lazy is considered failed only after evaluation has occurred and the underlying
-   * computation produced a {@link Throwable} other than an {@link OutOfMemoryError} or a {@link
-   * StackOverflowError}, which is not cached. An unevaluated Lazy is not considered failed.
+   * computation produced a {@link Throwable} other than an {@link OutOfMemoryError}, a {@link
+   * StackOverflowError} or a cancellation, which is not cached. An unevaluated Lazy is not
+   * considered failed.
    *
    * @return {@code true} if the computation has been evaluated and resulted in an exception; {@code
    *     false} otherwise (unevaluated, or evaluated successfully).

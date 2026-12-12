@@ -46,7 +46,7 @@ stateDiagram-v2
 
 A call counts towards the state it was admitted in. One still running when the circuit opens, or when `reset()` closes it, finishes without moving it, though the metrics still count it. So a slow success from before an outage cannot close the circuit while it is half-open. A half-open rejection's `retryAfter()` is the call timeout, and an open one's is the time left before the circuit half-opens.
 
-A call counts each attempt once, at the guard nearest the dependency. A repository and the service that calls it may each guard one dependency with the same breaker, as in `io.withCircuitBreaker(b).withRetry(p).withCircuitBreaker(b)`. The inner guard, reached on the call's thread or a thread the call starts, checks the circuit, times the attempt and counts it. So a retry's later attempts are turned away once the circuit opens, and a fallback between the guards cannot hide a failure: put the fallback outside the outer guard. The outer guard counts nothing, and while the circuit stays in the state it admitted the call in, its probe place goes to the first inner attempt. A guard reached after the call has finished is a call of its own. A thread an executor starts during the call belongs to the call while it runs.
+A call counts each attempt once, at the guard nearest the dependency. A repository and the service that calls it may each guard one dependency with the same breaker, as in `io.withCircuitBreaker(b).withRetry(p).withCircuitBreaker(b)`. The inner guard, reached on the call's thread or a thread the call starts, checks the circuit, times the attempt and counts it. So once the circuit opens, the retry's next attempt is turned away, and the retry stops there unless its policy waits the rejection out. Nor can a fallback between the guards hide a failure: put the fallback outside the outer guard. The outer guard counts nothing, and while the circuit stays in the state it admitted the call in, its probe place goes to the first inner attempt. A guard reached after the call has finished is a call of its own. A thread an executor starts during the call belongs to the call while it runs.
 
 ## Configuration
 
@@ -72,7 +72,7 @@ CircuitBreakerConfig config = CircuitBreakerConfig.builder()
 
 The `recordFailure` predicate is important: not every exception means the service is unhealthy. A `400 Bad Request` or a business validation error reflects a problem with the *request*, not the *service*. Only count failures that indicate the service itself is struggling. A cancelled call counts as neither a success nor a failure, whatever `recordFailure` says, and its `InterruptedException` passes through.
 
-A call slower than `callTimeout` counts once it has stopped. So a call that hangs where an interrupt cannot reach it would keep the circuit closed, or, running as a half-open probe, hold its place until it stops. With the default threshold of one, every other call is turned away meanwhile. Detach the call before protecting it, and the breaker counts it when the time runs out:
+A call slower than `callTimeout` counts once it has stopped. So a call that hangs where an interrupt cannot reach it would keep the circuit closed, or, running as a half-open probe, hold its place until it stops. With the default threshold of one, every other call is turned away meanwhile. A blocking socket read on a platform thread is such a call. Detach the call before protecting it, and the breaker counts it when the time runs out:
 
 <!-- verify -->
 ```java
@@ -228,13 +228,12 @@ A common pattern is to combine circuit breaker with retry. The order matters:
 // Circuit breaker inside retry: each retry attempt checks the circuit
 VTask<String> resilient = Retry.retryTask(
     paymentBreaker.protect(VTask.of(() -> paymentService.get(url))),
-    RetryPolicy.exponentialBackoff(3, Duration.ofMillis(200))
-        .retryIf(ex -> !(ex instanceof CircuitOpenException)));
+    RetryPolicy.exponentialBackoff(3, Duration.ofMillis(200)));
 ```
 
-Note the retry predicate: on a request path, `CircuitOpenException` should *not* be retried, because the circuit breaker has already determined the service is unhealthy. A service may guard such a call again with the same breaker; the inner guard still counts each attempt, as [The State Machine](#the-state-machine) describes. [Combined Patterns](combined.md) introduces `ResilienceBuilder`, which applies this ordering for you without manual wiring.
+The retry stops at the first attempt the open circuit turns away, and rethrows its `CircuitOpenException`, because the circuit breaker has already determined the service is unhealthy. Every retry does this, even one whose predicate selects the rejection, unless the policy also reads the rejection's wait; a predicate that leaves the rejection out stops there in any case. `RetryAfterHint::read` reads a server's `Retry-After` and the circuit's wait alike, so on a request path, a policy that waits for the server and should still stop at the circuit names what it retries with `retryOn`. A service may guard such a call again with the same breaker; the inner guard still counts each attempt, as [The State Machine](#the-state-machine) describes. [Combined Patterns](combined.md) introduces `ResilienceBuilder`, which applies this ordering for you without manual wiring.
 
-A caller that can afford to wait, such as a batch job, may retry the rejection instead. Give the policy `delayFrom(RetryAfterHint::read)`, and each retry waits for the circuit's time left rather than for its backoff, so it does not arrive early only to be turned away again. Keep `maxDelay` at least as long as the breaker's open duration: a shorter cap cuts the wait, and the retry spends an attempt on the open circuit:
+A caller that can afford to wait, such as a batch job, may retry the rejection instead. Give the policy `delayFrom(RetryAfterHint::read)`, and each retry waits for the circuit's time left rather than for its backoff, so it does not arrive early only to be turned away again. The policy must retry the rejection too, as a factory's policy does until `retryOn` or `retryIf` narrows it. Keep `maxDelay` at least as long as the breaker's open duration: a shorter cap cuts the wait, and the retry spends an attempt on the open circuit:
 
 <!-- verify -->
 ```java
