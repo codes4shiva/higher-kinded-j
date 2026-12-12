@@ -787,5 +787,147 @@ class WriterPathTest {
           .isThrownBy(() -> combined2.toString())
           .withMessageContaining("Combine failed");
     }
+
+    @Test
+    @DisplayName("Cached evaluation: second read returns same log without recomputation")
+    void secondReadUsesCachedLog() {
+      AtomicBoolean combineCalledCount = new AtomicBoolean(false);
+
+      Monoid<String> countingMonoid =
+          new Monoid<>() {
+            @Override
+            public String empty() {
+              return "";
+            }
+
+            @Override
+            public String combine(String a, String b) {
+              combineCalledCount.set(true);
+              return a + b;
+            }
+          };
+
+      WriterPath<String, Integer> path1 = WriterPath.writer(1, "a", countingMonoid);
+      WriterPath<String, Integer> path2 = WriterPath.writer(2, "b", countingMonoid);
+      WriterPath<String, Integer> combined = path1.zipWith(path2, Integer::sum);
+
+      // First read computes the log
+      combineCalledCount.set(false);
+      String firstRead = combined.written();
+      assertThat(firstRead).isEqualTo("ab");
+      assertThat(combineCalledCount.get()).isTrue();
+
+      // Second read uses cached value, so combine is not called again
+      combineCalledCount.set(false);
+      String secondRead = combined.written();
+      assertThat(secondRead).isEqualTo("ab");
+      assertThat(combineCalledCount.get()).isFalse();
+    }
+
+    @Test
+    @DisplayName("Multiple reads on complex tree: equals() uses cached log")
+    void equalsUsessCachedLog() {
+      AtomicBoolean combineCalledCount = new AtomicBoolean(false);
+
+      Monoid<String> countingMonoid =
+          new Monoid<>() {
+            @Override
+            public String empty() {
+              return "";
+            }
+
+            @Override
+            public String combine(String a, String b) {
+              combineCalledCount.set(true);
+              return a + b;
+            }
+          };
+
+      WriterPath<String, Integer> path1 = WriterPath.writer(1, "a", countingMonoid);
+      WriterPath<String, Integer> path2 = WriterPath.writer(2, "b", countingMonoid);
+      WriterPath<String, Integer> combined1 = path1.zipWith(path2, Integer::sum);
+
+      WriterPath<String, Integer> path3 = WriterPath.writer(1, "a", countingMonoid);
+      WriterPath<String, Integer> path4 = WriterPath.writer(2, "b", countingMonoid);
+      WriterPath<String, Integer> combined2 = path3.zipWith(path4, Integer::sum);
+
+      // First equals() computes both logs
+      combineCalledCount.set(false);
+      boolean firstEquals = combined1.equals(combined2);
+      assertThat(firstEquals).isTrue();
+      assertThat(combineCalledCount.get()).isTrue();
+
+      // Second equals() uses both cached logs
+      combineCalledCount.set(false);
+      boolean secondEquals = combined1.equals(combined2);
+      assertThat(secondEquals).isTrue();
+      assertThat(combineCalledCount.get()).isFalse();
+    }
+
+    @Test
+    @DisplayName("Single-element leaf is correctly traversed in computeLog")
+    void singleLeafTraversalWorks() {
+      WriterPath<String, Integer> pure = WriterPath.pure(42, STRING_MONOID);
+
+      // Pure has an empty log (Leaf of empty string)
+      assertThat(pure.written()).isEmpty();
+      assertThat(pure.value()).isEqualTo(42);
+    }
+
+    @Test
+    @DisplayName("currentLogNode wraps cached Evaluated in fresh Leaf")
+    void currentLogNodeAfterCachingCreatesNewLeaf() {
+      WriterPath<String, Integer> path1 = WriterPath.writer(1, "first", STRING_MONOID);
+      WriterPath<String, Integer> path2 = WriterPath.writer(2, "second", STRING_MONOID);
+
+      // Force evaluation of path1
+      path1.written();
+
+      // Calling map() after evaluation should still work correctly
+      WriterPath<String, Integer> mapped = path1.map(v -> v + 1);
+
+      // The mapped path should have the same log as path1
+      assertThat(mapped.written()).isEqualTo("first");
+      assertThat(mapped.value()).isEqualTo(2);
+
+      // Now join the mapped path with another
+      WriterPath<String, Integer> joined = mapped.zipWith(path2, Integer::sum);
+      assertThat(joined.written()).isEqualTo("firstsecond");
+    }
+
+    @Test
+    @DisplayName("Hashcode uses cached log on subsequent calls")
+    void hashCodeUsesCachedLog() {
+      AtomicBoolean combineCalledCount = new AtomicBoolean(false);
+
+      Monoid<String> countingMonoid =
+          new Monoid<>() {
+            @Override
+            public String empty() {
+              return "";
+            }
+
+            @Override
+            public String combine(String a, String b) {
+              combineCalledCount.set(true);
+              return a + b;
+            }
+          };
+
+      WriterPath<String, Integer> path1 = WriterPath.writer(1, "a", countingMonoid);
+      WriterPath<String, Integer> path2 = WriterPath.writer(2, "b", countingMonoid);
+      WriterPath<String, Integer> combined = path1.zipWith(path2, Integer::sum);
+
+      // First hashCode() computes the log
+      combineCalledCount.set(false);
+      int hash1 = combined.hashCode();
+      assertThat(combineCalledCount.get()).isTrue();
+
+      // Second hashCode() uses cached value, so combine is not called
+      combineCalledCount.set(false);
+      int hash2 = combined.hashCode();
+      assertThat(hash1).isEqualTo(hash2);
+      assertThat(combineCalledCount.get()).isFalse();
+    }
   }
 }
