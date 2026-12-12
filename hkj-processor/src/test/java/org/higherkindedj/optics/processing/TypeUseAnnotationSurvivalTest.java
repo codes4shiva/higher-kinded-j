@@ -14,10 +14,17 @@ import com.google.testing.compile.JavaFileObjects;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.io.Writer;
+import java.lang.classfile.Annotation;
+import java.lang.classfile.AnnotationElement;
+import java.lang.classfile.AnnotationValue;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute;
+import java.lang.constant.ClassDesc;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Stream;
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.RoundEnvironment;
 import javax.annotation.processing.SupportedAnnotationTypes;
@@ -1185,6 +1192,236 @@ class TypeUseAnnotationSurvivalTest {
     }
 
     @Test
+    @DisplayName(
+        "an annotation a jar set to a class its member's bound here does not take is left off")
+    void aClassValueTheBoundNoLongerTakesIsLeftOff(@TempDir Path tmp) throws IOException {
+      // Customer's class file was compiled against versions of these annotation types whose Class
+      // members took any class, and the classpath here has versions that bound them. javac reads a
+      // class literal against the bound where it compiles the lens. Plain is no Handler. Box is
+      // raw, so it is no Holder<?>, which no reading by erasure alone would tell. Strong is no
+      // array.
+      //
+      // Some types are missing, and javac fails where it reads the bound or searches between the
+      // value and the bound, superclass line first: Gated's bound; Weak's and Sub's superclasses,
+      // so Weak[] too; Extra before Handler among Reversed's interfaces; Gone3 among the supertypes
+      // of Sub3, the super bound Base3 is read against; and Gone2, the type argument of the
+      // Holder2 that Foo2 implements. Those are left off rather than asked about, which would
+      // throw. CycleA, whose line loops through two versions, is read once and left off, as it
+      // is no Handler.
+      //
+      // Kept: Ordered, as javac finds Handler before Extra; Strong, a Handler; int.class, a
+      // Class<Integer>; void.class, a Class<Void>; int[].class against its own bound; Strong.class
+      // against Class<Strong>; any class against a raw Class; and, as javac reads no supertype for
+      // them, Weak[].class against Serializable and Weak.class against Object.
+      List<JavaFileObject> shared =
+          List.of(
+              source("com.external.Handler", "package com.external; public interface Handler {}"),
+              source("com.external.Holder", "package com.external; public interface Holder<T> {}"),
+              source(
+                  "com.external.Strong",
+                  "package com.external; public class Strong implements Handler {}"));
+      Compilation library =
+          javac()
+              .compile(
+                  Stream.concat(
+                          shared.stream(),
+                          Stream.of(
+                              typeUse("Handled", "Class<?> value();"),
+                              typeUse("Listed", "Class<?>[] value();"),
+                              typeUse("Held", "Class<?> value();"),
+                              typeUse("Bounded", "Class<?> value();"),
+                              typeUse("Gated", "Class<?> value();"),
+                              typeUse("Weakly", "Class<? extends Handler> value();"),
+                              typeUse("Arrayed", "Class<?> value();"),
+                              typeUse("ArrayOnly", "Class<?> value();"),
+                              typeUse("Supered", "Class<? super Sub3> value();"),
+                              typeUse(
+                                  "Generic2",
+                                  "Class<? extends Holder2<? extends CharSequence>> value();"),
+                              source(
+                                  "com.external.Holder2",
+                                  "package com.external; public interface Holder2<T> {}"),
+                              source(
+                                  "com.external.Gone2",
+                                  "package com.external; public interface Gone2 extends CharSequence {}"),
+                              source(
+                                  "com.external.Foo2",
+                                  "package com.external; public class Foo2 implements Holder2<Gone2> {}"),
+                              source(
+                                  "com.external.Base3",
+                                  "package com.external; public class Base3 {}"),
+                              source(
+                                  "com.external.Gone3",
+                                  "package com.external; public class Gone3 extends Base3 {}"),
+                              source(
+                                  "com.external.Sub3",
+                                  "package com.external; public class Sub3 extends Gone3 {}"),
+                              typeUse(
+                                  "Counted",
+                                  "Class<?> value(); Class<?> unit(); Class<?> arrays();"
+                                      + " Class raw(); Class<?> exact(); Class<?> serial();"
+                                      + " Class<?> anything();"),
+                              source(
+                                  "com.external.GoneBase",
+                                  "package com.external; public class GoneBase {}"),
+                              source(
+                                  "com.external.Sub",
+                                  "package com.external; public class Sub extends GoneBase implements Handler {}"),
+                              source(
+                                  "com.external.Middle",
+                                  "package com.external; public class Middle implements Handler {}"),
+                              source(
+                                  "com.external.Weak",
+                                  "package com.external; public class Weak extends Middle {}"),
+                              source(
+                                  "com.external.Extra",
+                                  "package com.external; public interface Extra {}"),
+                              source(
+                                  "com.external.Ordered",
+                                  "package com.external; public class Ordered implements Handler, Extra {}"),
+                              source(
+                                  "com.external.Reversed",
+                                  "package com.external; public class Reversed implements Extra, Handler {}"),
+                              source(
+                                  "com.external.CycleA",
+                                  "package com.external; public class CycleA extends CycleB {}"),
+                              source(
+                                  "com.external.CycleB",
+                                  "package com.external; public class CycleB {}"),
+                              source(
+                                  "com.external.Plain",
+                                  "package com.external; public class Plain {}"),
+                              source(
+                                  "com.external.Box",
+                                  "package com.external; public class Box<T> implements Holder<T> {}"),
+                              source(
+                                  "com.external.Customer",
+                                  """
+                                  package com.external;
+
+                                  public record Customer(
+                                      @Handled(Plain.class) String handled,
+                                      @Listed({Strong.class, Plain.class}) String listed,
+                                      @Held(Box.class) String held,
+                                      @Bounded(Strong.class) String bounded,
+                                      @Gated(Strong.class) String gated,
+                                      @Weakly(Weak.class) String weakly,
+                                      @Arrayed(Weak[].class) String arrayed,
+                                      @Weakly(Ordered.class) String ordered,
+                                      @Weakly(Reversed.class) String reversed,
+                                      @Bounded(CycleA.class) String cyclic,
+                                      @Weakly(Sub.class) String sub,
+                                      @ArrayOnly(Strong.class) String arrayOnly,
+                                      @Supered(Base3.class) String supered,
+                                      @Generic2(Foo2.class) String generic,
+                                      @Counted(
+                                              value = int.class,
+                                              unit = void.class,
+                                              arrays = int[].class,
+                                              raw = Plain.class,
+                                              exact = Strong.class,
+                                              serial = Weak[].class,
+                                              anything = Weak.class)
+                                          String counted) {}
+                                  """)))
+                      .toList());
+      assertThat(library).succeeded();
+      Compilation versions =
+          javac()
+              .compile(
+                  Stream.concat(
+                          shared.stream(),
+                          Stream.of(
+                              typeUse("Handled", "Class<? extends Handler> value();"),
+                              typeUse("Listed", "Class<? extends Handler>[] value();"),
+                              typeUse("Held", "Class<? extends Holder<?>> value();"),
+                              typeUse("Bounded", "Class<? extends Handler> value();"),
+                              typeUse("Gated", "Class<? extends Gone> value();"),
+                              typeUse("Arrayed", "Class<? extends Handler[]> value();"),
+                              typeUse("ArrayOnly", "Class<? extends Object[]> value();"),
+                              source(
+                                  "com.external.Gone",
+                                  "package com.external; public interface Gone {}"),
+                              source(
+                                  "com.external.CycleB",
+                                  "package com.external; public class CycleB extends CycleA {}"),
+                              source(
+                                  "com.external.CycleA",
+                                  "package com.external; public class CycleA {}"),
+                              typeUse(
+                                  "Counted",
+                                  "Class<? extends Number> value(); Class<? super Void> unit();"
+                                      + " Class<? extends int[]> arrays(); Class raw();"
+                                      + " Class<Strong> exact();"
+                                      + " Class<? extends java.io.Serializable> serial();"
+                                      + " Class<? extends Object> anything();")))
+                      .toList());
+      assertThat(versions).succeeded();
+
+      // The other versions come first on the classpath, so javac reads them in place of the
+      // library's.
+      Path versionClasses =
+          classDirectory(versions, Files.createDirectory(tmp.resolve("versions")));
+      Path libraryClasses = classDirectory(library, Files.createDirectory(tmp.resolve("library")));
+      Files.delete(versionClasses.resolve("com/external/Gone.class"));
+      Files.delete(libraryClasses.resolve("com/external/Middle.class"));
+      Files.delete(libraryClasses.resolve("com/external/Extra.class"));
+      Files.delete(libraryClasses.resolve("com/external/GoneBase.class"));
+      Files.delete(libraryClasses.resolve("com/external/Gone3.class"));
+      Files.delete(libraryClasses.resolve("com/external/Gone2.class"));
+      // The library's CycleA extends CycleB, and the version of CycleB here extends CycleA: a cycle
+      // javac reports only after the processors run, which the walk must not follow for ever.
+      Files.delete(versionClasses.resolve("com/external/CycleA.class"));
+      Compilation compilation =
+          javac()
+              .withClasspath(classpathWith(versionClasses, libraryClasses))
+              .withProcessors(new ImportOpticsProcessor())
+              .compile(
+                  source(
+                      "com.external.package-info",
+                      """
+                      @ImportOptics({com.external.Customer.class})
+                      package com.external;
+
+                      import org.higherkindedj.optics.annotations.ImportOptics;
+                      """));
+
+      assertThat(compilation).succeeded();
+      for (String skewed :
+          List.of(
+              "handled",
+              "listed",
+              "held",
+              "gated",
+              "weakly",
+              "arrayed",
+              "reversed",
+              "cyclic",
+              "sub",
+              "arrayOnly",
+              "supered",
+              "generic")) {
+        assertGeneratedCodeContains(
+            compilation,
+            "com.external.CustomerLenses",
+            "public static Lens<Customer, String> " + skewed + "()");
+      }
+      assertGeneratedCodeContains(
+          compilation,
+          "com.external.CustomerLenses",
+          "public static Lens<Customer, @Bounded(Strong.class) String> bounded()");
+      assertGeneratedCodeContains(
+          compilation,
+          "com.external.CustomerLenses",
+          "public static Lens<Customer, @Weakly(Ordered.class) String> ordered()");
+      assertGeneratedCodeContains(
+          compilation,
+          "com.external.CustomerLenses",
+          "@Counted(value = int.class, unit = void.class, arrays = int[].class, raw = Plain.class,"
+              + " exact = Strong.class, serial = Weak[].class, anything = Weak.class)");
+    }
+
+    @Test
     @DisplayName("an annotation a jar wrote against another version of its types is left off")
     void anAnnotationWrittenAgainstAnotherVersionIsLeftOff(@TempDir Path tmp) throws IOException {
       // Customer's class file was compiled against one version of each annotation type below, and
@@ -1368,6 +1605,233 @@ class TypeUseAnnotationSurvivalTest {
           List.of("@Widened(", "@FromByte(", "@FromShort(", "@IntFits(", "@CharFits(")) {
         assertGeneratedCodeContains(compilation, "com.external.CustomerLenses", kept);
       }
+    }
+
+    @Test
+    @DisplayName("an annotation whose unset member's type this classpath lacks is left off")
+    void anUnsetMemberOfAMissingTypeLeavesItOff(@TempDir Path tmp) throws IOException {
+      // The record's class file stores only the values it sets. javac reads every member's type
+      // when it compiles the generated lens. The classpath still has Level, so @Present is kept.
+      Compilation library =
+          javac()
+              .compile(
+                  typeUse("Tagged", "String value(); Inner inner() default @Inner;"),
+                  typeUse("Listed", "String value(); Inner[] inners() default {};"),
+                  typeUse("Ranked", "String value(); Grade grade() default Grade.LOW;"),
+                  typeUse("Present", "String value(); Level level() default Level.LOW;"),
+                  source("com.external.Inner", "package com.external; public @interface Inner {}"),
+                  source("com.external.Grade", "package com.external; public enum Grade { LOW }"),
+                  source("com.external.Level", "package com.external; public enum Level { LOW }"),
+                  source(
+                      "com.external.Customer",
+                      """
+                      package com.external;
+
+                      public record Customer(
+                          @Tagged("t") String tagged,
+                          @Listed("l") String listed,
+                          @Ranked("r") String ranked,
+                          @Present("p") String present) {}
+                      """));
+      assertThat(library).succeeded();
+      Path classes = classDirectory(library, Files.createDirectory(tmp.resolve("library")));
+      Files.delete(classes.resolve("com/external/Inner.class"));
+      Files.delete(classes.resolve("com/external/Grade.class"));
+
+      Compilation compilation =
+          javac()
+              .withClasspath(classpathWith(classes))
+              .withProcessors(new ImportOpticsProcessor())
+              .compile(
+                  source(
+                      "com.external.package-info",
+                      """
+                      @ImportOptics({com.external.Customer.class})
+                      package com.external;
+
+                      import org.higherkindedj.optics.annotations.ImportOptics;
+                      """));
+
+      assertThat(compilation).succeeded();
+      for (String omitted : List.of("tagged", "listed", "ranked")) {
+        assertGeneratedCodeContains(
+            compilation,
+            "com.external.CustomerLenses",
+            "public static Lens<Customer, String> " + omitted + "()");
+      }
+      assertGeneratedCodeContains(
+          compilation,
+          "com.external.CustomerLenses",
+          "public static Lens<Customer, @Present(\"p\") String> present()");
+    }
+
+    @Test
+    @DisplayName("an annotation whose target on this classpath leaves out type uses is left off")
+    void anAnnotationNoLongerForTypeUsesIsLeftOff(@TempDir Path tmp) throws IOException {
+      Compilation library =
+          javac()
+              .compile(
+                  typeUse("Moved", ""),
+                  typeUse("Untargeted", ""),
+                  typeUse("Both", ""),
+                  source(
+                      "com.external.Customer",
+                      """
+                      package com.external;
+
+                      public record Customer(
+                          @Moved String moved, @Untargeted String untargeted, @Both String both) {}
+                      """));
+      assertThat(library).succeeded();
+      Compilation versions =
+          javac()
+              .compile(
+                  source(
+                      "com.external.Moved",
+                      """
+                      package com.external;
+
+                      import java.lang.annotation.ElementType;
+                      import java.lang.annotation.Retention;
+                      import java.lang.annotation.RetentionPolicy;
+                      import java.lang.annotation.Target;
+
+                      @Retention(RetentionPolicy.RUNTIME)
+                      @Target(ElementType.FIELD)
+                      public @interface Moved {}
+                      """),
+                  source(
+                      "com.external.Untargeted",
+                      """
+                      package com.external;
+
+                      import java.lang.annotation.Retention;
+                      import java.lang.annotation.RetentionPolicy;
+
+                      @Retention(RetentionPolicy.RUNTIME)
+                      public @interface Untargeted {}
+                      """),
+                  source(
+                      "com.external.Both",
+                      """
+                      package com.external;
+
+                      import java.lang.annotation.ElementType;
+                      import java.lang.annotation.Retention;
+                      import java.lang.annotation.RetentionPolicy;
+                      import java.lang.annotation.Target;
+
+                      @Retention(RetentionPolicy.RUNTIME)
+                      @Target({ElementType.FIELD, ElementType.TYPE_USE})
+                      public @interface Both {}
+                      """));
+      assertThat(versions).succeeded();
+
+      // javac reads these definitions first. Only @Both still applies to type uses.
+      Compilation compilation =
+          javac()
+              .withClasspath(
+                  classpathWith(
+                      classDirectory(versions, Files.createDirectory(tmp.resolve("versions"))),
+                      classDirectory(library, Files.createDirectory(tmp.resolve("library")))))
+              .withProcessors(new ImportOpticsProcessor())
+              .compile(
+                  source(
+                      "com.external.package-info",
+                      """
+                      @ImportOptics({com.external.Customer.class})
+                      package com.external;
+
+                      import org.higherkindedj.optics.annotations.ImportOptics;
+                      """));
+
+      assertThat(compilation).succeeded();
+      for (String omitted : List.of("moved", "untargeted")) {
+        assertGeneratedCodeContains(
+            compilation,
+            "com.external.CustomerLenses",
+            "public static Lens<Customer, String> " + omitted + "()");
+      }
+      assertGeneratedCodeContains(
+          compilation,
+          "com.external.CustomerLenses",
+          "public static Lens<Customer, @Both String> both()");
+    }
+
+    @Test
+    @DisplayName("an annotation whose target names a kind this JDK lacks is left off")
+    void anAnnotationTargetingAKindThisJdkLacksIsLeftOff(@TempDir Path tmp) throws IOException {
+      Compilation library =
+          javac()
+              .compile(
+                  typeUse("Later", ""),
+                  typeUse("Elsewhere", ""),
+                  source(
+                      "com.external.Customer",
+                      """
+                      package com.external;
+
+                      public record Customer(@Later String later, @Elsewhere String elsewhere) {}
+                      """));
+      assertThat(library).succeeded();
+      Path classes = classDirectory(library, Files.createDirectory(tmp.resolve("library")));
+      // As a later JDK may write them: @Later names TYPE_USE beside a kind this JDK's ElementType
+      // lacks, and @Elsewhere names that kind alone. javac refuses @Later where it checks a
+      // declaration, such as the wither's parameter, and reading either as an enum would throw.
+      retarget(classes.resolve("com/external/Later.class"), "FUTURE_KIND", "TYPE_USE");
+      retarget(classes.resolve("com/external/Elsewhere.class"), "FUTURE_KIND");
+
+      Compilation compilation =
+          javac()
+              .withClasspath(classpathWith(classes))
+              .withProcessors(new ImportOpticsProcessor())
+              .compile(
+                  source(
+                      "com.external.package-info",
+                      """
+                      @ImportOptics({com.external.Customer.class})
+                      package com.external;
+
+                      import org.higherkindedj.optics.annotations.ImportOptics;
+                      """));
+
+      assertThat(compilation).succeeded();
+      for (String omitted : List.of("later", "elsewhere")) {
+        assertGeneratedCodeContains(
+            compilation,
+            "com.external.CustomerLenses",
+            "public static Lens<Customer, String> " + omitted + "()");
+      }
+    }
+
+    /** Rewrites an annotation type's class file so that its {@code @Target} names these kinds. */
+    private static void retarget(Path classFile, String... kinds) throws IOException {
+      ClassDesc target = ClassDesc.of("java.lang.annotation.Target");
+      ClassDesc elementType = ClassDesc.of("java.lang.annotation.ElementType");
+      AnnotationElement named =
+          AnnotationElement.of(
+              "value",
+              AnnotationValue.ofArray(
+                  Stream.of(kinds)
+                      .<AnnotationValue>map(kind -> AnnotationValue.ofEnum(elementType, kind))
+                      .toList()));
+      ClassFile files = ClassFile.of();
+      byte[] rewritten =
+          files.transformClass(
+              files.parse(Files.readAllBytes(classFile)),
+              (builder, element) ->
+                  builder.with(
+                      element instanceof RuntimeVisibleAnnotationsAttribute annotations
+                          ? RuntimeVisibleAnnotationsAttribute.of(
+                              annotations.annotations().stream()
+                                  .map(
+                                      annotation ->
+                                          annotation.classSymbol().equals(target)
+                                              ? Annotation.of(target, named)
+                                              : annotation)
+                                  .toList())
+                          : element));
+      Files.write(classFile, rewritten);
     }
 
     @Test
