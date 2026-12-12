@@ -108,6 +108,8 @@ flowchart TB
 
 The order goes from each step to the next, on the dotted lines, while `AUDIT` joins each step's entries onto the log so far. A `Writer` is a value, not a description of work to run later: `flatMap` calls the next step at once. So `fulfil` has done its work when it returns, and `run()` only reads the result it holds. A chain built in a loop runs without growing the stack, but a step that calls itself through `flatMap` recurses as any Java method does. With `Monoids.list()`, each join copies the log so far, so for a chain of thousands of steps the time grows with the square of the log's length. For a log that long, keep a count or a summary instead, or write each entry out as it happens.
 
+This performance issue applied to `Writer.flatMap` on the standard library's monad, but `WriterPath` now uses a persistent tree structure to avoid copying: its `via`, `then`, and `zipWith` join two log sub-trees in O(1) time without copying either one. The combined log is computed only on the first read through a fully iterative traversal that does not overflow the stack. So `WriterPath` chains of thousands of steps incur no quadratic cost with the library's standard monoids. Custom monoids that copy their values on `combine` or `combineAll` will still see quadratic cost; such monoids should override `combineAll` to process the full list at once and avoid repeated copying.
+
 ## Choosing the log's `Monoid` {#choosing-the-logs-monoid}
 
 The `Monoid` decides what the log is. Choose another, and the steps keep another kind of log:

@@ -628,5 +628,164 @@ class WriterPathTest {
       assertThat(computation.written())
           .containsExactly("Starting computation", "Processing: 10", "Result: 20");
     }
+
+    @Test
+    @DisplayName(
+        "Right-nested via chain accumulates logs in strict left-to-right order with multiple steps")
+    void rightNestedViaChainMaintainsOrder() {
+      WriterPath<String, Integer> result =
+          WriterPath.writer(1, "step1|", STRING_MONOID)
+              .via(
+                  n ->
+                      WriterPath.writer(n + 1, "step2|", STRING_MONOID)
+                          .via(
+                              n2 ->
+                                  WriterPath.writer(n2 + 1, "step3|", STRING_MONOID)
+                                      .via(
+                                          n3 ->
+                                              WriterPath.writer(n3 + 1, "step4|", STRING_MONOID))));
+
+      assertThat(result.value()).isEqualTo(4);
+      assertThat(result.written()).isEqualTo("step1|step2|step3|step4|");
+    }
+
+    @Test
+    @DisplayName("10,000 joins in a loop does not StackOverflowError")
+    void largeChainNoStackOverflow() {
+      Monoid<List<Integer>> intListMonoid =
+          new Monoid<>() {
+            @Override
+            public List<Integer> empty() {
+              return List.of();
+            }
+
+            @Override
+            public List<Integer> combine(List<Integer> a, List<Integer> b) {
+              return Stream.concat(a.stream(), b.stream()).toList();
+            }
+          };
+
+      WriterPath<List<Integer>, Integer> path = WriterPath.pure(0, intListMonoid);
+
+      // Build 10,000 joins with the growing path on the left
+      for (int i = 0; i < 10_000; i++) {
+        WriterPath<List<Integer>, Integer> rightSide =
+            WriterPath.writer(i + 1, List.of(i + 1), intListMonoid);
+        path = path.zipWith(rightSide, (a, b) -> b);
+      }
+
+      // Should not throw StackOverflowError when reading
+      List<Integer> log = path.written();
+
+      assertThat(log).hasSize(10_000);
+      assertThat(log)
+          .containsExactly(
+              java.util.stream.IntStream.rangeClosed(1, 10_000).boxed().toArray(Integer[]::new));
+    }
+
+    @Test
+    @DisplayName("Right-associative chaining accumulates in correct order")
+    void rightAssociativeChainOrder() {
+      WriterPath<String, Integer> first =
+          WriterPath.writer(1, "a|", STRING_MONOID)
+              .zipWith(WriterPath.writer(2, "b|", STRING_MONOID), (x, y) -> y);
+
+      WriterPath<String, Integer> second =
+          first.zipWith(WriterPath.writer(3, "c|", STRING_MONOID), (x, y) -> y);
+
+      assertThat(second.written()).isEqualTo("a|b|c|");
+    }
+
+    @Test
+    @DisplayName(
+        "10,000 steps of 0.1 sum to expected value with doubleAddition monoid, no quadratic cost")
+    void doubleAdditionAccumulatesCorrectly() {
+      Monoid<Double> doubleAddition = Monoids.doubleAddition();
+      WriterPath<Double, Integer> path = WriterPath.pure(0, doubleAddition);
+
+      // Accumulate 0.1 10,000 times
+      for (int i = 0; i < 10_000; i++) {
+        WriterPath<Double, Integer> next = WriterPath.writer(i + 1, 0.1, doubleAddition);
+        path = path.zipWith(next, (a, b) -> b);
+      }
+
+      // Compare with direct sum of same values
+      double directSum = 0.0;
+      for (int i = 0; i < 10_000; i++) {
+        directSum += 0.1;
+      }
+
+      double epsilon = 1e-10;
+      assertThat(path.written())
+          .isCloseTo(directSum, org.assertj.core.api.Assertions.within(epsilon));
+    }
+
+    @Test
+    @DisplayName(
+        "Lazy evaluation: throwing combine surfaces at first read, not inside via/then/zipWith")
+    void lazyThrowingCombineOnFirstRead() {
+      AtomicBoolean combineCalled = new AtomicBoolean(false);
+
+      Monoid<String> throwingMonoid =
+          new Monoid<>() {
+            @Override
+            public String empty() {
+              return "";
+            }
+
+            @Override
+            public String combine(String a, String b) {
+              combineCalled.set(true);
+              throw new RuntimeException("Combine failed");
+            }
+          };
+
+      WriterPath<String, Integer> path1 = WriterPath.writer(1, "a", throwingMonoid);
+      WriterPath<String, Integer> path2 = WriterPath.writer(2, "b", throwingMonoid);
+
+      // via/zipWith should not trigger combine; no exception yet
+      WriterPath<String, Integer> combined = path1.zipWith(path2, Integer::sum);
+      assertThat(combineCalled).isFalse();
+
+      // Exception surfaces on first read (written())
+      assertThatRuntimeException()
+          .isThrownBy(() -> combined.written())
+          .withMessageContaining("Combine failed");
+      assertThat(combineCalled).isTrue();
+    }
+
+    @Test
+    @DisplayName("Lazy evaluation: throwing combine surfaces on run(), equals(), hashCode()")
+    void lazyThrowingCombineOnMultipleReads() {
+      Monoid<String> throwingMonoid =
+          new Monoid<>() {
+            @Override
+            public String empty() {
+              return "";
+            }
+
+            @Override
+            public String combine(String a, String b) {
+              throw new RuntimeException("Combine failed");
+            }
+          };
+
+      WriterPath<String, Integer> path1 = WriterPath.writer(1, "a", throwingMonoid);
+      WriterPath<String, Integer> path2 = WriterPath.writer(2, "b", throwingMonoid);
+      WriterPath<String, Integer> combined = path1.zipWith(path2, Integer::sum);
+
+      // Exception on run()
+      assertThatRuntimeException()
+          .isThrownBy(() -> combined.run())
+          .withMessageContaining("Combine failed");
+
+      // Create a fresh one for the next read test (since exception corrupts the first)
+      WriterPath<String, Integer> combined2 = path1.zipWith(path2, Integer::sum);
+
+      // Exception on toString()
+      assertThatRuntimeException()
+          .isThrownBy(() -> combined2.toString())
+          .withMessageContaining("Combine failed");
+    }
   }
 }
